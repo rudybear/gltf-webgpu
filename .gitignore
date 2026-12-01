@@ -7,3 +7,4 @@ tmp_interactivity_spec.adoc
 tsconfig.tsbuildinfo
 packages/**/dist/
 packages/**/node_modules/
+.test-build/

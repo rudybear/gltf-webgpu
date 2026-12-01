@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test:interactivity": "npm --prefix packages/interactivity run test"
+    "test:interactivity": "npm --prefix packages/interactivity run test",
+    "test:gltf21": "node scripts/test-gltf21.mjs",
+    "sync:gltf21-fixtures": "node scripts/sync-gltf21-fixtures.mjs"
   },
   "devDependencies": {
     "@breezystack/lamejs": "^1.2.7",
