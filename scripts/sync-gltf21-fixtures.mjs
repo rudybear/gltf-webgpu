@@ -11,7 +11,7 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, rmSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -39,7 +39,7 @@ if (from) {
   } catch {
     // not a git checkout
   }
-  source = { repo: resolve(from), path: ".", commit };
+  source = { repo: basename(resolve(from)), path: ".", commit };
 } else {
   const commit = git(repo, "rev-parse", rev);
   const tmp = mkdtempSync(join(tmpdir(), "gltf21-fixtures-"));
@@ -47,7 +47,7 @@ if (from) {
   execFileSync("git", ["-C", repo, "archive", "--format=tar", "-o", tarFile, commit, "fixtures/gltf-2.1"]);
   execFileSync("tar", ["-xf", tarFile, "-C", DEST, "--strip-components=2"]);
   rmSync(tmp, { recursive: true, force: true });
-  source = { repo, rev, path: "fixtures/gltf-2.1", commit };
+  source = { repo: "rudybear/gltf-interactivity", rev, path: "fixtures/gltf-2.1", commit };
 }
 
 writeFileSync(join(DEST, "SOURCE.json"), JSON.stringify({ ...source, syncedBy: "scripts/sync-gltf21-fixtures.mjs" }, null, 2) + "\n");
