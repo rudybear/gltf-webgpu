@@ -384,7 +384,7 @@ export class Renderer {
         indexFormat = primitive.indices instanceof Uint32Array ? "uint32" : "uint16";
       }
 
-      const instanceCount = primitive.instances.length ? primitive.instances.length / 16 : 1;
+      const instanceCount = primitive.instances.length / 16;
       const jointCount = primitive.jointMatrices ? primitive.jointMatrices.length / 16 : 0;
       const skinUniformBuffer = device.createBuffer({
         size: 32,
@@ -443,7 +443,7 @@ export class Renderer {
       if (!mesh) {
         continue;
       }
-      const nextCount = primitive.instances.length ? primitive.instances.length / 16 : 1;
+      const nextCount = primitive.instances.length / 16;
       if (mesh.instanceBuffer.size < primitive.instances.byteLength) {
         mesh.instanceBuffer = device.createBuffer({
           size: primitive.instances.byteLength,
@@ -1762,9 +1762,9 @@ export class Renderer {
       material.roughnessFactor,
       material.normalScale,
       material.occlusionStrength,
-      material.emissiveFactor[0],
-      material.emissiveFactor[1],
-      material.emissiveFactor[2],
+      material.emissiveFactor[0] * (material.emissiveStrength ?? 1),
+      material.emissiveFactor[1] * (material.emissiveStrength ?? 1),
+      material.emissiveFactor[2] * (material.emissiveStrength ?? 1),
       material.alphaCutoff,
       material.alphaMode,
       material.doubleSided ? 1 : 0,
@@ -1872,6 +1872,7 @@ function defaultMaterial(): RenderMaterial {
     metallicFactor: 1,
     roughnessFactor: 1,
     emissiveFactor: [0, 0, 0],
+    emissiveStrength: 1,
     normalScale: 1,
     occlusionStrength: 1,
     alphaMode: 0,

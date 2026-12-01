@@ -1949,6 +1949,12 @@ function findMeshNodeIndex(data: any, startIndex: number): number | null {
   return null;
 }
 
+// glTF 2.1 core features are active only when asset.minVersion >= 2.1.
+function assetMinVersionAtLeast21(data: any): boolean {
+  const m = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.exec(data?.asset?.minVersion ?? "");
+  return m !== null && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 1));
+}
+
 function resolvePointerValue(data: any, pointer: string): { value: any; isValid: boolean } {
   const tokens = pointer.split("/").filter(Boolean).map(decodePointerToken);
   let current: any = data;
@@ -2022,6 +2028,23 @@ function resolvePointerValue(data: any, pointer: string): { value: any; isValid:
       if (token === "scale") {
         return { value: [1, 1, 1], isValid: true };
       }
+      // glTF 2.1 core: node.visible defaults to true (only when asset.minVersion >= 2.1).
+      if (token === "visible" && i === tokens.length - 1 && assetMinVersionAtLeast21(data)) {
+        return { value: true, isValid: true };
+      }
+    }
+    // glTF 2.1 core: material.emissiveStrength defaults to 1 (only when asset.minVersion >= 2.1).
+    if (
+      token === "emissiveStrength" &&
+      i === tokens.length - 1 &&
+      current !== null &&
+      typeof current === "object" &&
+      current[token] === undefined &&
+      Array.isArray(data.materials) &&
+      data.materials.includes(current) &&
+      assetMinVersionAtLeast21(data)
+    ) {
+      return { value: 1, isValid: true };
     }
     if (token === "weights") {
       const nextToken = tokens[i + 1];

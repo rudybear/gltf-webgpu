@@ -1,8 +1,40 @@
+import { bufferChunkIndex, getBufferBytes, isGlbBytes, parseContainer, type Container } from "./container";
+import {
+  Gltf21ValidationError,
+  UniqueIdIndex,
+  core21Active,
+  validate21,
+  type Diagnostic
+} from "./gltf21";
+import { dirname, joinUri, loadFlatAsset, type ExternalAssetInstance, type ImageSource, type UriResolver } from "./external";
+import {
+  boundingVolumeWorld,
+  shapeLines,
+  type Aabb,
+  type BoundingVolumeDef,
+  type BoundingVolumeWorld,
+  type ShapeDef,
+  type ShapeMeshData
+} from "./shapes";
+
+export { UniqueIdIndex, core21Active, validate21, Gltf21ValidationError, type Diagnostic };
+export type { ExternalAssetInstance };
+
 export type GltfJson = {
   asset: {
     version: string;
+    minVersion?: string;
     generator?: string;
   };
+  uniqueIds?: Record<string, { pointer: string }>;
+  files?: Array<{
+    uri?: string;
+    bufferView?: number;
+    mimeType: string;
+    aliases?: Array<{ alias: string; file: number }>;
+  }>;
+  externalAssets?: Array<{ file: number; name?: string }>;
+  shapes?: ShapeDef[];
   scene?: number;
   scenes?: GltfScene[];
   nodes?: GltfNode[];
@@ -12,7 +44,7 @@ export type GltfJson = {
   images?: GltfImage[];
   samplers?: GltfSampler[];
   skins?: GltfSkin[];
-  buffers?: Array<{ uri?: string; byteLength: number }>;
+  buffers?: Array<{ uri?: string; byteLength: number; chunk?: number }>;
   bufferViews?: GltfBufferView[];
   accessors?: GltfAccessor[];
   animations?: unknown[];
@@ -22,7 +54,20 @@ export type GltfJson = {
 
 export type GltfDocument = {
   json: GltfJson;
+  /** Bytes backing buffer 0 when it is GLB-stored (legacy convenience for audio/interactivity). */
   binaryChunk?: ArrayBuffer;
+  /** Parsed GLB/glTF container (chunk list for GLBv2/GLBv3). */
+  container?: Container;
+  /** True when asset.minVersion >= 2.1, i.e. glTF 2.1 core features are active. */
+  core21: boolean;
+  /** Structural validation results (errors make the load fail; warnings are kept here). */
+  diagnostics: Diagnostic[];
+  /** Unique-ID lookup (uid -> pointer -> object). */
+  uniqueIds: UniqueIdIndex;
+  /** Present after external-asset flattening: resolved bytes that replace uri/chunk lookups. */
+  resolved?: { buffers: ArrayBuffer[]; images: ImageSource[] };
+  /** One entry per node that instantiated an external asset. */
+  externalAssetInstances: ExternalAssetInstance[];
 };
 
 export type GltfAccessor = {
@@ -57,6 +102,10 @@ export type GltfPrimitive = {
 };
 
 export type GltfNode = {
+  /** glTF 2.1 core visibility (honored only when asset.minVersion >= 2.1). */
+  visible?: boolean;
+  externalAsset?: number;
+  boundingVolume?: BoundingVolumeDef;
   mesh?: number;
   skin?: number;
   children?: number[];
@@ -119,6 +168,8 @@ export type GltfMaterial = {
     };
   };
   emissiveFactor?: [number, number, number];
+  /** glTF 2.1 core (honored only when asset.minVersion >= 2.1). */
+  emissiveStrength?: number;
   alphaMode?: "OPAQUE" | "MASK" | "BLEND";
   alphaCutoff?: number;
   extensions?: {
@@ -172,6 +223,7 @@ export type GltfMaterial = {
 export type GltfTexture = {
   source?: number;
   sampler?: number;
+  extensions?: { EXT_texture_webp?: { source?: number } };
 };
 
 export type GltfImage = {
@@ -206,6 +258,8 @@ export type RenderMaterial = {
   metallicFactor: number;
   roughnessFactor: number;
   emissiveFactor: [number, number, number];
+  /** Multiplies emissiveFactor in the shader (core 2.1 emissiveStrength or KHR_materials_emissive_strength). */
+  emissiveStrength: number;
   normalScale: number;
   occlusionStrength: number;
   alphaMode: number;
@@ -260,8 +314,20 @@ export type RenderNode = {
   baseMatrix?: Float32Array<ArrayBufferLike>;
   usesMatrix: boolean;
   animatedTrs: boolean;
+  /** Own visibility: core 2.1 `visible` AND KHR_node_visibility (ancestors not considered). */
   visible: boolean;
   baseVisible: boolean;
+  /** Core 2.1 `visible` flag alone (animatable via the `visible` channel path). */
+  visibleCore: boolean;
+  baseVisibleCore: boolean;
+  /** KHR_node_visibility flag alone. */
+  visibleExt: boolean;
+  baseVisibleExt: boolean;
+  /**
+   * Effective visibility after the hierarchy: own visibility AND all ancestors,
+   * false for nodes outside the active scene. Recomputed by updateWorldMatrices.
+   */
+  worldVisible: boolean;
   selectable: boolean;
   baseSelectable: boolean;
   hoverable: boolean;
@@ -278,6 +344,8 @@ export type RenderPrimitive = {
   uvs: Float32Array<ArrayBufferLike>;
   uvs1: Float32Array<ArrayBufferLike>;
   indices?: Uint16Array | Uint32Array;
+  /** Attribute semantics present on the source primitive (e.g. TEXCOORD_1; gaps are allowed in 2.1). */
+  attributeNames: string[];
   bounds: { min: [number, number, number]; max: [number, number, number] };
   instances: Float32Array<ArrayBufferLike>;
   materialIndex: number;
@@ -289,7 +357,7 @@ export type RenderPrimitive = {
 
 export type RenderAnimationChannel = {
   targetNode: number;
-  path: "translation" | "rotation" | "scale";
+  path: "translation" | "rotation" | "scale" | "visible";
   input: Float32Array;
   output: Float32Array;
   componentCount: number;
@@ -311,7 +379,27 @@ export type RenderAnimation = {
   pointerChannels: RenderAnimationPointerChannel[];
 };
 
+export type RenderShape = {
+  index: number;
+  type: string;
+  def: ShapeDef;
+  /** Local-space wireframe segments (xyz,xyz pairs). */
+  lines: Float32Array;
+};
+
+export type RenderBoundingVolume = {
+  nodeIndex: number;
+  shapeIndex: number;
+  def: BoundingVolumeDef;
+};
+
 export type RenderScene = {
+  core21: boolean;
+  diagnostics: Diagnostic[];
+  uniqueIds: UniqueIdIndex;
+  shapes: RenderShape[];
+  boundingVolumes: RenderBoundingVolume[];
+  externalAssetInstances: ExternalAssetInstance[];
   primitives: RenderPrimitive[];
   materials: RenderMaterial[];
   materialBases: RenderMaterial[];
@@ -336,11 +424,35 @@ export type RenderBounds = {
 };
 
 type GltfSource = ArrayBuffer | string | File;
-type GltfOptions = { fileMap?: Map<string, File> };
+type GltfOptions = {
+  fileMap?: Map<string, File>;
+  /** Overrides how external resources (buffers, images, files) are read. Receives base-joined paths/URLs. */
+  resolver?: UriResolver;
+  /** Directory/URL of the loaded asset, against which relative URIs resolve. */
+  baseUri?: string;
+};
 
-const GLB_MAGIC = 0x46546c67;
-const CHUNK_JSON = 0x4e4f534a;
-const CHUNK_BIN = 0x004e4942;
+type LoadBytesOptions = GltfOptions & { identity?: string };
+
+function lookupResolver(options: GltfOptions): UriResolver {
+  if (options.resolver) {
+    return options.resolver;
+  }
+  return async (uri: string) => {
+    const file = lookupExternalFile(options.fileMap, uri);
+    if (file) {
+      return new Uint8Array(await file.arrayBuffer());
+    }
+    if (/^(https?:|blob:|\/)/i.test(uri)) {
+      const response = await fetch(uri);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch ${uri}: ${response.status}`);
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    }
+    throw new Error(`External resource not found: ${uri}`);
+  };
+}
 
 export async function loadGltf(source: GltfSource, options: GltfOptions = {}): Promise<GltfDocument> {
   if (typeof source === "string") {
@@ -348,111 +460,134 @@ export async function loadGltf(source: GltfSource, options: GltfOptions = {}): P
     if (!response.ok) {
       throw new Error(`Failed to fetch glTF: ${response.status}`);
     }
-    if (source.toLowerCase().endsWith(".glb")) {
-      const buffer = await response.arrayBuffer();
-      return parseGlb(buffer);
-    }
-    const text = await response.text();
-    return { json: parseJson(text) };
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return loadGltfBytes(bytes, { ...options, baseUri: options.baseUri ?? dirname(source), identity: source });
   }
-
   if (source instanceof File) {
-    const lower = source.name.toLowerCase();
-    const buffer = await source.arrayBuffer();
-    if (lower.endsWith(".glb")) {
-      return parseGlb(buffer);
-    }
-    return { json: parseJson(new TextDecoder().decode(buffer)) };
+    return loadGltfBytes(new Uint8Array(await source.arrayBuffer()), { ...options, identity: source.name });
   }
-
-  if (isGlb(source)) {
-    return parseGlb(source);
-  }
-
-  return { json: parseJson(new TextDecoder().decode(source)) };
+  return loadGltfBytes(new Uint8Array(source), options);
 }
 
-export async function loadGltfFromFiles(files: FileList | File[]): Promise<GltfDocument> {
-  const list = Array.from(files);
-  const gltfFile = list.find((file) => file.name.toLowerCase().endsWith(".gltf"));
-  const glbFile = list.find((file) => file.name.toLowerCase().endsWith(".glb"));
-  if (glbFile) {
-    return loadGltf(glbFile);
+/**
+ * Parse a .gltf/.glb (GLBv2 or GLBv3), validate it, resolve every buffer and
+ * image and instantiate external assets. Throws Gltf21ValidationError for
+ * structural errors; warnings are returned in `doc.diagnostics`.
+ */
+export async function loadGltfBytes(
+  bytes: Uint8Array | ArrayBuffer | string,
+  options: LoadBytesOptions = {}
+): Promise<GltfDocument> {
+  const flat = await loadFlatAsset(bytes, {
+    resolver: lookupResolver(options),
+    baseUri: options.baseUri ?? "",
+    identity: options.identity
+  });
+  const json = flat.json as GltfJson;
+  const container = flat.container;
+  let binaryChunk: ArrayBuffer | undefined;
+  if (container.kind === "glb" && json.buffers?.[0] && json.buffers[0].uri === undefined && container.json.buffers?.[0]?.uri === undefined) {
+    binaryChunk = flat.buffers[0];
   }
-  if (!gltfFile) {
+  for (const d of flat.diagnostics) {
+    if (d.severity === "warning") {
+      console.warn(`[glTF 2.1] ${d.code}: ${d.message}`);
+    }
+  }
+  return {
+    json,
+    binaryChunk,
+    container,
+    core21: core21Active(json),
+    diagnostics: flat.diagnostics,
+    uniqueIds: new UniqueIdIndex(json),
+    resolved: { buffers: flat.buffers, images: flat.images },
+    externalAssetInstances: flat.instances
+  };
+}
+
+export async function loadGltfFromFiles(files: FileList | File[], extra: Pick<GltfOptions, "baseUri" | "resolver"> = {}): Promise<GltfDocument> {
+  const list = Array.from(files);
+  const fileMap = new Map(list.map((file) => [file.name, file]));
+  const main = await pickMainFile(list);
+  return loadGltf(main, { fileMap, ...extra });
+}
+
+/**
+ * Pick the entry asset among dropped files. With several .gltf/.glb files (glTF 2.1
+ * external assets are shipped as extra .glb/.gltf files) the entry is the one no other
+ * candidate refers to; ties prefer .glb (historic behavior), then the first listed.
+ */
+async function pickMainFile(list: File[]): Promise<File> {
+  const candidates = list.filter((file) => /\.(gltf|glb)$/i.test(file.name));
+  if (candidates.length === 0) {
     throw new Error("No .gltf or .glb file provided.");
   }
-  const fileMap = new Map(list.map((file) => [file.name, file]));
-  return loadGltf(gltfFile, { fileMap });
-}
-
-function parseJson(text: string): GltfJson {
-  const json = JSON.parse(text) as GltfJson;
-  if (!json.asset?.version) {
-    throw new Error("Invalid glTF asset.");
+  if (candidates.length === 1) {
+    return candidates[0];
   }
-  return json;
-}
-
-function isGlb(buffer: ArrayBuffer): boolean {
-  if (buffer.byteLength < 12) {
-    return false;
-  }
-  const header = new DataView(buffer, 0, 12);
-  return header.getUint32(0, true) === GLB_MAGIC;
-}
-
-function parseGlb(buffer: ArrayBuffer): GltfDocument {
-  const view = new DataView(buffer);
-  const magic = view.getUint32(0, true);
-  if (magic !== GLB_MAGIC) {
-    throw new Error("Invalid GLB header.");
-  }
-  const totalLength = view.getUint32(8, true);
-  if (totalLength !== buffer.byteLength) {
-    throw new Error("GLB length mismatch.");
-  }
-
-  let offset = 12;
-  let json: GltfJson | null = null;
-  let bin: ArrayBuffer | undefined;
-
-  while (offset < buffer.byteLength) {
-    const chunkLength = view.getUint32(offset, true);
-    const chunkType = view.getUint32(offset + 4, true);
-    const chunkStart = offset + 8;
-    const chunkEnd = chunkStart + chunkLength;
-
-    if (chunkEnd > buffer.byteLength) {
-      throw new Error("GLB chunk out of bounds.");
+  const referenced = new Set<string>();
+  const base = (uri: string) => {
+    try {
+      return decodeURIComponent(uri).split("/").pop() ?? uri;
+    } catch {
+      return uri.split("/").pop() ?? uri;
     }
-
-    const chunk = buffer.slice(chunkStart, chunkEnd);
-    if (chunkType === CHUNK_JSON) {
-      json = parseJson(new TextDecoder().decode(chunk));
-    } else if (chunkType === CHUNK_BIN) {
-      bin = chunk;
+  };
+  for (const file of candidates) {
+    try {
+      const json = parseContainer(new Uint8Array(await file.arrayBuffer())).json;
+      for (const entry of [...(json.files ?? []), ...(json.buffers ?? []), ...(json.images ?? [])]) {
+        if (typeof entry.uri === "string" && !entry.uri.startsWith("data:")) {
+          referenced.add(base(entry.uri));
+        }
+      }
+    } catch {
+      // Unparseable candidates are reported when (and if) they are loaded.
     }
-
-    offset = chunkEnd;
   }
-
-  if (!json) {
-    throw new Error("GLB missing JSON chunk.");
-  }
-
-  return { json, binaryChunk: bin };
+  const roots = candidates.filter((file) => !referenced.has(file.name));
+  const pool = roots.length > 0 ? roots : candidates;
+  return pool.find((file) => /\.glb$/i.test(file.name)) ?? pool[0];
 }
 
 export async function buildRenderScene(doc: GltfDocument, options: GltfOptions = {}): Promise<RenderScene> {
   const json = doc.json;
-  if (!json.meshes || !json.accessors || !json.bufferViews || !json.buffers) {
+  const core21 = doc.core21 ?? core21Active(json);
+  const sceneExtras = (nodes: RenderNode[], buffers: ArrayBuffer[]) => {
+    const meshProvider = (meshIndex: number): ShapeMeshData | null => readShapeMesh(json, buffers, meshIndex);
+    const shapes: RenderShape[] = (json.shapes ?? []).map((def, index) => ({
+      index,
+      type: def.type,
+      def,
+      lines: shapeLines(def, meshProvider)
+    }));
+    const boundingVolumes: RenderBoundingVolume[] = [];
+    (json.nodes ?? []).forEach((node, nodeIndex) => {
+      const bv = node.boundingVolume;
+      if (bv && json.shapes?.[bv.shape]) {
+        boundingVolumes.push({ nodeIndex, shapeIndex: bv.shape, def: bv });
+      }
+    });
     return {
+      core21,
+      diagnostics: doc.diagnostics ?? [],
+      uniqueIds: doc.uniqueIds ?? new UniqueIdIndex(json),
+      shapes,
+      boundingVolumes,
+      externalAssetInstances: doc.externalAssetInstances ?? [],
+      nodes
+    };
+  };
+  if (!json.meshes || !json.accessors || !json.bufferViews || !json.buffers) {
+    const nodes = buildNodes(json, core21);
+    updateWorldMatrices(nodes, json);
+    return {
+      ...sceneExtras(nodes, []),
       primitives: [],
       materials: [],
       materialBases: [],
       samplers: [],
-      nodes: [],
       skins: [],
       animations: [],
       bounds: null,
@@ -466,7 +601,8 @@ export async function buildRenderScene(doc: GltfDocument, options: GltfOptions =
     json.materials ?? [],
     json.textures ?? [],
     json.images ?? [],
-    samplers.length
+    samplers.length,
+    core21
   );
   const meshPrimitives: RenderPrimitive[][] = [];
 
@@ -603,6 +739,7 @@ export async function buildRenderScene(doc: GltfDocument, options: GltfOptions =
         uvs,
         uvs1,
         indices,
+        attributeNames: Object.keys(primitive.attributes),
         bounds: computeBoundsFromPositions(positions),
         instances: new Float32Array(),
         materialIndex: primitive.material ?? 0,
@@ -615,15 +752,15 @@ export async function buildRenderScene(doc: GltfDocument, options: GltfOptions =
     meshPrimitives.push(primitives);
   }
 
-  const nodes = buildNodes(json);
+  const nodes = buildNodes(json, core21);
   updateWorldMatrices(nodes, json);
   const skins = buildSkins(json, buffers);
   const primitives = collectInstances(json, meshPrimitives, nodes);
   updateSkinMatrices(primitives, nodes, skins);
-  const animations = buildAnimations(json, buffers, nodes);
+  const animations = buildAnimations(json, buffers, nodes, core21);
   const bounds = computeSceneBounds(primitives, nodes);
   const materialBases = materials.map((material) => cloneMaterial(material));
-  return { primitives, materials, materialBases, samplers, nodes, skins, animations, bounds, json };
+  return { ...sceneExtras(nodes, buffers), primitives, materials, materialBases, samplers, skins, animations, bounds, json };
 }
 
 export function updateWorldMatrices(nodes: RenderNode[], json: GltfJson) {
@@ -631,13 +768,32 @@ export function updateWorldMatrices(nodes: RenderNode[], json: GltfJson) {
   const sceneIndex = typeof json.scene === "number" ? json.scene : 0;
   let rootNodes = scenes[sceneIndex]?.nodes ?? [];
   if (rootNodes.length === 0 && nodes.length > 0) {
-    rootNodes = nodes.map((_, index) => index);
+    // No usable scene: treat every parentless node as a root.
+    const isChild = new Set<number>();
+    nodes.forEach((node) => node.children.forEach((child) => isChild.add(child)));
+    rootNodes = nodes.map((_, index) => index).filter((index) => !isChild.has(index));
   }
 
+  // Nodes outside the active scene are never displayed.
+  for (const node of nodes) {
+    node.worldVisible = false;
+  }
   const identity = identityMat4();
   for (const nodeIndex of rootNodes) {
-    computeWorldMatrices(nodeIndex, identity, nodes);
+    computeWorldMatrices(nodeIndex, identity, nodes, true);
   }
+}
+
+/** Set the KHR_node_visibility flag (own visibility = core AND extension). */
+export function setNodeVisibleExt(node: RenderNode, visible: boolean) {
+  node.visibleExt = visible;
+  node.visible = node.visibleCore && node.visibleExt;
+}
+
+/** Set the core glTF 2.1 `visible` flag (own visibility = core AND extension). */
+export function setNodeVisibleCore(node: RenderNode, visible: boolean) {
+  node.visibleCore = visible;
+  node.visible = node.visibleCore && node.visibleExt;
 }
 
 export function applyAnimationFrame(scene: RenderScene, time: number, animationIndex = 0) {
@@ -654,6 +810,8 @@ export function applyAnimationFrame(scene: RenderScene, time: number, animationI
     node.translation = [...node.baseTranslation];
     node.rotation = [...node.baseRotation];
     node.scale = [...node.baseScale];
+    node.visibleCore = node.baseVisibleCore;
+    node.visibleExt = node.baseVisibleExt;
     node.visible = node.baseVisible;
     node.selectable = node.baseSelectable;
     node.hoverable = node.baseHoverable;
@@ -679,6 +837,8 @@ export function applyAnimationFrame(scene: RenderScene, time: number, animationI
       node.scale = [value[0], value[1], value[2]];
     } else if (channel.path === "rotation") {
       node.rotation = normalizeQuat([value[0], value[1], value[2], value[3]]);
+    } else if (channel.path === "visible") {
+      setNodeVisibleCore(node, value[0] !== 0);
     }
   }
 
@@ -697,18 +857,22 @@ export function refreshInstanceMatrices(scene: RenderScene) {
     const instanceMatrices: number[] = [];
     for (const nodeIndex of primitive.nodeIndices) {
       const mat = scene.nodes[nodeIndex].worldMatrix;
-      if (!scene.nodes[nodeIndex].visible) {
+      if (!scene.nodes[nodeIndex].worldVisible) {
         continue;
       }
       for (let i = 0; i < 16; i += 1) {
         instanceMatrices.push(mat[i]);
       }
     }
-    primitive.instances = ensureInstanceMatrices(instanceMatrices);
+    // An empty array means "draw nothing" (every owning node hidden).
+    primitive.instances = new Float32Array(instanceMatrices);
   }
 }
 
 async function resolveBuffers(doc: GltfDocument, fileMap?: Map<string, File>): Promise<ArrayBuffer[]> {
+  if (doc.resolved) {
+    return doc.resolved.buffers;
+  }
   const json = doc.json;
   const buffers = json.buffers ?? [];
   const resolved: ArrayBuffer[] = [];
@@ -716,6 +880,11 @@ async function resolveBuffers(doc: GltfDocument, fileMap?: Map<string, File>): P
   for (let i = 0; i < buffers.length; i += 1) {
     const bufferDef = buffers[i];
     if (!bufferDef.uri) {
+      const bytes = doc.container ? getBufferBytes(doc.container, i) : undefined;
+      if (bytes) {
+        resolved.push(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+        continue;
+      }
       if (!doc.binaryChunk) {
         throw new Error("GLB binary chunk missing.");
       }
@@ -1030,19 +1199,21 @@ function collectInstances(
             const skinnedPrimitive = clonePrimitive(primitive);
             skinnedPrimitive.nodeIndices = [nodeIndex];
             skinnedPrimitive.skinIndex = node.skin;
-            skinnedPrimitive.instances = new Float32Array(node.worldMatrix);
+            skinnedPrimitive.instances = node.worldVisible ? new Float32Array(node.worldMatrix) : new Float32Array(0);
             instancesByPrimitive.push(skinnedPrimitive);
           } else {
             primitive.nodeIndices.push(nodeIndex);
-            const mat = node.worldMatrix;
-            for (let i = 0; i < 16; i += 1) {
-              instanceMatrices.push(mat[i]);
+            if (node.worldVisible) {
+              const mat = node.worldMatrix;
+              for (let i = 0; i < 16; i += 1) {
+                instanceMatrices.push(mat[i]);
+              }
             }
           }
         }
       });
-      if (instanceMatrices.length > 0) {
-        primitive.instances = ensureInstanceMatrices(instanceMatrices);
+      if (primitive.nodeIndices.length > 0) {
+        primitive.instances = new Float32Array(instanceMatrices);
         instancesByPrimitive.push(primitive);
       }
     }
@@ -1055,7 +1226,8 @@ function buildMaterials(
   materials: GltfMaterial[],
   textures: GltfTexture[],
   images: GltfImage[],
-  samplerCount: number
+  samplerCount: number,
+  core21 = false
 ): RenderMaterial[] {
   if (materials.length === 0) {
     return [defaultMaterial()];
@@ -1069,6 +1241,7 @@ function buildMaterials(
       metallicFactor: pbr.metallicFactor ?? 1,
       roughnessFactor: pbr.roughnessFactor ?? 1,
       emissiveFactor: material.emissiveFactor ?? [0, 0, 0],
+      emissiveStrength: emissiveStrengthOf(material, core21),
       normalScale: material.normalTexture?.scale ?? 1,
       occlusionStrength: material.occlusionTexture?.strength ?? 1,
       alphaMode: alphaModeToId(material.alphaMode),
@@ -1118,12 +1291,26 @@ function buildMaterials(
   });
 }
 
+/**
+ * Core 2.1 `emissiveStrength` applies only when asset.minVersion >= 2.1; otherwise
+ * the functionally equivalent KHR_materials_emissive_strength extension is honored.
+ */
+function emissiveStrengthOf(material: GltfMaterial, core21: boolean): number {
+  if (core21 && typeof material.emissiveStrength === "number") {
+    return material.emissiveStrength;
+  }
+  const ext = (material.extensions as { KHR_materials_emissive_strength?: { emissiveStrength?: number } } | undefined)
+    ?.KHR_materials_emissive_strength;
+  return typeof ext?.emissiveStrength === "number" ? ext.emissiveStrength : 1;
+}
+
 function defaultMaterial(): RenderMaterial {
   return {
     baseColorFactor: [1, 1, 1, 1],
     metallicFactor: 1,
     roughnessFactor: 1,
     emissiveFactor: [0, 0, 0],
+    emissiveStrength: 1,
     normalScale: 1,
     occlusionStrength: 1,
     alphaMode: 0,
@@ -1174,7 +1361,10 @@ function buildTextureInfo(
   }
   const texture = textures[info.index];
   let imageIndex: number | null = null;
-  if (texture && texture.source !== undefined) {
+  const webpSource = texture?.extensions?.EXT_texture_webp?.source;
+  if (texture && webpSource !== undefined) {
+    imageIndex = webpSource;
+  } else if (texture && texture.source !== undefined) {
     imageIndex = texture.source;
   } else if (info.index < imageCount) {
     imageIndex = info.index;
@@ -1210,7 +1400,7 @@ function alphaModeToId(mode?: "OPAQUE" | "MASK" | "BLEND"): number {
   }
 }
 
-function buildNodes(json: GltfJson): RenderNode[] {
+function buildNodes(json: GltfJson, core21 = false): RenderNode[] {
   const nodes = json.nodes ?? [];
   return nodes.map((node) => {
     const matrix = node.matrix ? new Float32Array(node.matrix) : undefined;
@@ -1226,6 +1416,8 @@ function buildNodes(json: GltfJson): RenderNode[] {
     const rotation = baseTransform.rotation;
     const scale = baseTransform.scale;
     const visibilityExt = (node.extensions as { KHR_node_visibility?: { visible?: boolean } } | undefined)?.KHR_node_visibility;
+    // glTF 2.1 core `visible` is honored only when asset.minVersion >= 2.1.
+    const coreVisible = core21 ? node.visible ?? true : true;
     const selectableExt = (node.extensions as { KHR_node_selectability?: { selectable?: boolean } } | undefined)?.KHR_node_selectability;
     const hoverableExt = (node.extensions as { KHR_node_hoverability?: { hoverable?: boolean } } | undefined)?.KHR_node_hoverability;
     return {
@@ -1244,8 +1436,13 @@ function buildNodes(json: GltfJson): RenderNode[] {
       baseMatrix: matrix ? new Float32Array(matrix) : undefined,
       usesMatrix: hasMatrix,
       animatedTrs: false,
-      visible: visibilityExt?.visible ?? true,
-      baseVisible: visibilityExt?.visible ?? true,
+      visible: coreVisible && (visibilityExt?.visible ?? true),
+      baseVisible: coreVisible && (visibilityExt?.visible ?? true),
+      visibleCore: coreVisible,
+      baseVisibleCore: coreVisible,
+      visibleExt: visibilityExt?.visible ?? true,
+      baseVisibleExt: visibilityExt?.visible ?? true,
+      worldVisible: true,
       selectable: selectableExt?.selectable ?? true,
       baseSelectable: selectableExt?.selectable ?? true,
       hoverable: hoverableExt?.hoverable ?? true,
@@ -1254,7 +1451,7 @@ function buildNodes(json: GltfJson): RenderNode[] {
   });
 }
 
-function buildAnimations(json: GltfJson, buffers: ArrayBuffer[], nodes: RenderNode[]): RenderAnimation[] {
+function buildAnimations(json: GltfJson, buffers: ArrayBuffer[], nodes: RenderNode[], core21 = false): RenderAnimation[] {
   const animations = json.animations ?? [];
   const accessors = json.accessors;
   const bufferViews = json.bufferViews;
@@ -1300,12 +1497,16 @@ function buildAnimations(json: GltfJson, buffers: ArrayBuffer[], nodes: RenderNo
           interpolation: sampler.interpolation ?? "LINEAR"
         });
       } else {
-        const path = channel.target?.path as "translation" | "rotation" | "scale";
+        const path = channel.target?.path as "translation" | "rotation" | "scale" | "visible";
         if (!path) {
           continue;
         }
+        if (path === "visible" && !core21) {
+          // `visible` is animatable only with asset.minVersion >= 2.1; ignore otherwise.
+          continue;
+        }
         const targetNode = channel.target?.node ?? 0;
-        if (nodes[targetNode]) {
+        if (nodes[targetNode] && path !== "visible") {
           nodes[targetNode].animatedTrs = true;
         }
         channels.push({
@@ -1331,8 +1532,23 @@ export async function loadImageBitmaps(
   if (images.length === 0) {
     return [];
   }
-  const buffers = await resolveBuffers(doc, options.fileMap);
   const bitmaps: Array<ImageBitmap | null> = [];
+  if (doc.resolved) {
+    for (let i = 0; i < images.length; i += 1) {
+      const source = doc.resolved.images[i];
+      try {
+        if (!source) {
+          throw new Error("unresolved image");
+        }
+        const copy = new Uint8Array(source.bytes);
+        bitmaps.push(await createImageBitmap(new Blob([copy], source.mimeType ? { type: source.mimeType } : {})));
+      } catch {
+        bitmaps.push(null);
+      }
+    }
+    return bitmaps;
+  }
+  const buffers = await resolveBuffers(doc, options.fileMap);
 
   for (const image of images) {
     try {
@@ -1466,9 +1682,13 @@ function resetMaterialTransforms(scene: RenderScene) {
   }
 }
 
-function applyNodePointerValue(node: RenderNode, tokens: string[], value: number[]): boolean {
+function applyNodePointerValue(node: RenderNode, tokens: string[], value: number[], core21: boolean): boolean {
   if (tokens[2] === "extensions" && tokens[3] === "KHR_node_visibility" && tokens[4] === "visible") {
-    node.visible = Boolean(value[0]);
+    setNodeVisibleExt(node, Boolean(value[0]));
+    return true;
+  }
+  if (core21 && tokens[2] === "visible" && tokens.length === 3) {
+    setNodeVisibleCore(node, Boolean(value[0]));
     return true;
   }
   if (tokens[2] === "extensions" && tokens[3] === "KHR_node_selectability" && tokens[4] === "selectable") {
@@ -1519,7 +1739,7 @@ export function applyPointerValue(scene: RenderScene, pointer: string, value: nu
     if (!node) {
       return false;
     }
-    return applyNodePointerValue(node, tokens, value);
+    return applyNodePointerValue(node, tokens, value, scene.core21);
   }
   if (tokens[0] !== "materials") {
     return false;
@@ -1538,6 +1758,14 @@ export function applyPointerValue(scene: RenderScene, pointer: string, value: nu
   }
   if (tokens[2] === "emissiveFactor" && value.length >= 3) {
     material.emissiveFactor = [value[0], value[1], value[2]];
+    return true;
+  }
+  if (
+    (tokens[2] === "emissiveStrength" ||
+      (tokens[2] === "extensions" && tokens[3] === "KHR_materials_emissive_strength" && tokens[4] === "emissiveStrength")) &&
+    value.length >= 1
+  ) {
+    material.emissiveStrength = value[0];
     return true;
   }
   const target = resolveTextureInfoFromPointer(material, tokens);
@@ -1627,6 +1855,7 @@ function cloneMaterial(material: RenderMaterial): RenderMaterial {
     metallicFactor: material.metallicFactor,
     roughnessFactor: material.roughnessFactor,
     emissiveFactor: [...material.emissiveFactor],
+    emissiveStrength: material.emissiveStrength,
     normalScale: material.normalScale,
     occlusionStrength: material.occlusionStrength,
     alphaMode: material.alphaMode,
@@ -1743,13 +1972,6 @@ function normalizeNormalVectors(normals: Float32Array) {
   }
 }
 
-function ensureInstanceMatrices(values: number[]): Float32Array {
-  if (values.length === 0) {
-    return identityMat4();
-  }
-  return new Float32Array(values);
-}
-
 function clonePrimitive(primitive: RenderPrimitive): RenderPrimitive {
   return {
     positions: primitive.positions,
@@ -1761,6 +1983,7 @@ function clonePrimitive(primitive: RenderPrimitive): RenderPrimitive {
     uvs: primitive.uvs,
     uvs1: primitive.uvs1,
     indices: primitive.indices,
+    attributeNames: primitive.attributeNames,
     bounds: primitive.bounds,
     instances: primitive.instances,
     materialIndex: primitive.materialIndex,
@@ -1889,11 +2112,12 @@ function identityMat4(): Float32Array {
   return identity;
 }
 
-function computeWorldMatrices(nodeIndex: number, parentMatrix: Float32Array, nodes: RenderNode[]) {
+function computeWorldMatrices(nodeIndex: number, parentMatrix: Float32Array, nodes: RenderNode[], parentVisible: boolean) {
   const node = nodes[nodeIndex];
   if (!node) {
     return;
   }
+  node.worldVisible = parentVisible && node.visible;
   const baseMatrix = node.matrix;
   const useMatrix = baseMatrix && !node.animatedTrs ? baseMatrix : null;
   const localMatrix = useMatrix
@@ -1902,7 +2126,7 @@ function computeWorldMatrices(nodeIndex: number, parentMatrix: Float32Array, nod
   node.localMatrix = localMatrix;
   const world = multiplyMat4(parentMatrix, localMatrix);
   node.worldMatrix = world;
-  node.children.forEach((child) => computeWorldMatrices(child, world, nodes));
+  node.children.forEach((child) => computeWorldMatrices(child, world, nodes, node.worldVisible));
 }
 
 function mat4FromTrs(
@@ -2071,4 +2295,72 @@ function transformPoint(mat: Float32Array, x: number, y: number, z: number): [nu
   const ny = mat[1] * x + mat[5] * y + mat[9] * z + mat[13];
   const nz = mat[2] * x + mat[6] * y + mat[10] * z + mat[14];
   return [nx, ny, nz];
+}
+
+// ---------------------------------------------------------------------------
+// glTF 2.1: shapes, bounding volumes, unique IDs
+// ---------------------------------------------------------------------------
+
+/** Positions/indices of a mesh's single primitive for mesh-based shapes (triangle modes only). */
+function readShapeMesh(json: GltfJson, buffers: ArrayBuffer[], meshIndex: number): ShapeMeshData | null {
+  const prim = json.meshes?.[meshIndex]?.primitives?.[0];
+  if (!prim || !json.accessors || !json.bufferViews || prim.attributes.POSITION === undefined || buffers.length === 0) {
+    return null;
+  }
+  try {
+    const positions = readAccessorFloat32(prim.attributes.POSITION, json.accessors, json.bufferViews, buffers, 3);
+    let indices: ArrayLike<number> | undefined =
+      prim.indices !== undefined ? readAccessorIndices(prim.indices, json.accessors, json.bufferViews, buffers) : undefined;
+    const mode = prim.mode ?? 4;
+    if (mode === 5 || mode === 6) {
+      const count = indices ? indices.length : positions.length / 3;
+      const at = (i: number) => (indices ? indices[i] : i);
+      const tri: number[] = [];
+      for (let i = 0; i + 2 < count; i += 1) {
+        if (mode === 5) {
+          tri.push(...(i % 2 === 0 ? [at(i), at(i + 1), at(i + 2)] : [at(i + 1), at(i), at(i + 2)]));
+        } else {
+          tri.push(at(0), at(i + 1), at(i + 2));
+        }
+      }
+      indices = tri;
+    } else if (mode !== 4) {
+      return null;
+    }
+    return { positions, indices };
+  } catch {
+    return null;
+  }
+}
+
+/** World-space bounds of every node bounding volume (box/sphere), using current node transforms. */
+export function getWorldBoundingVolumes(scene: RenderScene): Array<{ nodeIndex: number; shapeIndex: number; world: BoundingVolumeWorld }> {
+  const out: Array<{ nodeIndex: number; shapeIndex: number; world: BoundingVolumeWorld }> = [];
+  for (const bv of scene.boundingVolumes) {
+    const node = scene.nodes[bv.nodeIndex];
+    const shape = scene.shapes[bv.shapeIndex];
+    if (!node || !shape) {
+      continue;
+    }
+    const world = boundingVolumeWorld(node.worldMatrix, bv.def, shape.def);
+    if (world) {
+      out.push({ nodeIndex: bv.nodeIndex, shapeIndex: bv.shapeIndex, world });
+    }
+  }
+  return out;
+}
+
+export type { Aabb, BoundingVolumeWorld, ShapeDef, BoundingVolumeDef };
+
+/** Resolve a unique ID to the JSON object it names (undefined if unknown). */
+export function resolveUniqueId(scene: Pick<RenderScene, "uniqueIds">, id: string): { pointer: string; value: unknown } | undefined {
+  const entry = scene.uniqueIds.get(id);
+  return entry ? { pointer: entry.pointer, value: entry.value } : undefined;
+}
+
+/** Render node index for a unique ID that points at `/nodes/<n>` (undefined otherwise). */
+export function uniqueIdToNodeIndex(scene: Pick<RenderScene, "uniqueIds">, id: string): number | undefined {
+  const entry = scene.uniqueIds.get(id);
+  const m = entry ? /^\/nodes\/(\d+)$/.exec(entry.pointer) : null;
+  return m ? Number(m[1]) : undefined;
 }

@@ -6,6 +6,9 @@ import {
   loadGltfFromFiles,
   loadImageBitmaps,
   refreshInstanceMatrices,
+  setNodeVisibleExt,
+  uniqueIdToNodeIndex,
+  getWorldBoundingVolumes,
   updateSkinMatrices,
   updateWorldMatrices,
   type RenderScene
@@ -13,6 +16,7 @@ import {
 import { parseInteractivity, summarizeInteractivity } from "../extensions/interactivity";
 import { AudioSystem } from "../extensions/audio";
 import { InteractivityRuntime } from "../runtime";
+import { ShapesOverlay } from "./shapes-overlay";
 import { initWebGpu } from "../shared/webgpu";
 import { OrbitCamera } from "../renderer/camera";
 import { mat4Invert, vec3Normalize, vec3TransformDirection, vec3TransformMat4, type Vec3 } from "../renderer/math";
@@ -34,6 +38,7 @@ app.innerHTML = `
         <button class="primary" id="loadButton">Load glTF/glb</button>
         <button id="resetButton">Reset View</button>
         <button id="audioButton" disabled>Audio: n/a</button>
+        <button id="shapesButton" title="glTF 2.1 shapes and bounding volumes (wireframe)">Shapes: off</button>
       </div>
     </header>
     <section class="panel workspace">
@@ -63,6 +68,7 @@ app.innerHTML = `
       </div>
       <div class="canvas-wrap">
         <canvas id="viewerCanvas"></canvas>
+        <canvas id="overlayCanvas" class="overlay-canvas"></canvas>
       </div>
     </section>
     <div class="side-column">
@@ -122,6 +128,8 @@ const scenePanel = document.querySelector<HTMLDivElement>("#sceneList");
 const interactivityCard = document.querySelector<HTMLDivElement>("#interactivityCard");
 const interactivityStatus = document.querySelector<HTMLSpanElement>("#interactivityStatus");
 const audioButton = document.querySelector<HTMLButtonElement>("#audioButton");
+const shapesButton = document.querySelector<HTMLButtonElement>("#shapesButton");
+const overlayCanvas = document.querySelector<HTMLCanvasElement>("#overlayCanvas");
 
 if (
   !canvas ||
@@ -147,7 +155,9 @@ if (
   !sheenBoost ||
   !scenePanel ||
   !interactivityCard ||
-  !audioButton
+  !audioButton ||
+  !shapesButton ||
+  !overlayCanvas
 ) {
   throw new Error("Missing viewer UI elements.");
 }
@@ -156,6 +166,11 @@ canvas.width = 1280;
 canvas.height = 720;
 
 const camera = new OrbitCamera();
+const shapesOverlay = new ShapesOverlay(overlayCanvas, canvas);
+shapesButton.addEventListener("click", () => {
+  shapesOverlay.setEnabled(!shapesOverlay.enabled);
+  shapesButton.textContent = shapesOverlay.enabled ? "Shapes: on" : "Shapes: off";
+});
 
 const fileInput = document.createElement("input");
 fileInput.type = "file";
@@ -373,8 +388,9 @@ iblInput.addEventListener("change", async () => {
     iblInput.value = "";
   }
 });
-const loadModelFiles = async (files: File[]) => {
-  const doc = await loadGltfFromFiles(files);
+const loadModelFiles = async (files: File[], baseUrl?: string) => {
+  // baseUrl (automation loads) lets nested external assets be fetched on demand.
+  const doc = await loadGltfFromFiles(files, baseUrl ? { baseUri: baseUrl } : {});
   const json = doc.json;
   const ext = json.extensions?.KHR_interactivity;
   const graph = parseInteractivity(ext);
@@ -446,7 +462,7 @@ const loadModelFiles = async (files: File[]) => {
       setNodeVisibility: (nodeIndex, visible) => {
         const node = scene.nodes[nodeIndex];
         if (node) {
-          node.visible = visible;
+          setNodeVisibleExt(node, visible);
           interactivityDirty = true;
         }
       },
@@ -489,9 +505,27 @@ const loadModelFiles = async (files: File[]) => {
     return `<p>Image ${index}: ${image.width}x${image.height}</p>`;
   }).join("");
 
+  const esc = (text: string) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const uidRows = scene.uniqueIds
+    .list()
+    .map((entry) => {
+      const nodeIndex = uniqueIdToNodeIndex(scene, entry.id);
+      const node = nodeIndex !== undefined ? scene.nodes[nodeIndex] : undefined;
+      const name = nodeIndex !== undefined ? json.nodes?.[nodeIndex]?.name : undefined;
+      const state = node ? ` | visible: ${node.worldVisible}` : "";
+      return `<p class="uid-row">UID <code>${esc(entry.id)}</code> -> ${esc(entry.pointer)}${name ? ` (${esc(name)})` : ""}${state}</p>`;
+    })
+    .join("");
+  const gltf21Rows = `
+      <p>asset: version ${esc(json.asset.version)}${json.asset.minVersion ? `, minVersion ${esc(json.asset.minVersion)}` : ""} | 2.1 core: ${scene.core21 ? "active" : "inactive"}</p>
+      ${scene.shapes.length || scene.boundingVolumes.length ? `<p>Shapes: ${scene.shapes.length} | Bounding volumes: ${scene.boundingVolumes.length}</p>` : ""}
+      ${scene.externalAssetInstances.length ? `<p>External asset instances: ${scene.externalAssetInstances.length}</p>` : ""}
+      ${scene.diagnostics.map((d) => `<p class="muted">${esc(d.code)}: ${esc(d.message)}</p>`).join("")}
+      ${uidRows ? `<p>Unique IDs (${scene.uniqueIds.size}):</p>${uidRows}` : ""}`;
   scenePanel.innerHTML = `
     <div class="card">
       <strong>${primaryFile.name}</strong>
+      ${gltf21Rows}
       <p>Nodes: ${json.nodes?.length ?? 0}</p>
       <p>Meshes: ${json.meshes?.length ?? 0}</p>
       <p>Primitives: ${scene.primitives.length}</p>
@@ -742,7 +776,7 @@ const pickNode = (
     const bounds = primitive.bounds;
     for (const nodeIndex of primitive.nodeIndices) {
       const node = scene.nodes[nodeIndex];
-      if (!node || !node.visible) {
+      if (!node || !node.worldVisible) {
         continue;
       }
       if (mode === "select" && !node.selectable) {
@@ -799,7 +833,7 @@ const pickNode = (
       ) / 2;
       for (const nodeIndex of primitive.nodeIndices) {
         const node = scene.nodes[nodeIndex];
-        if (!node || !node.visible) {
+        if (!node || !node.worldVisible) {
           continue;
         }
         if (mode === "select" && !node.selectable) {
@@ -925,6 +959,9 @@ const animationLoop = (time: number) => {
       interactivityStatus.textContent = `Interactivity: idle${audioInfo}`;
     }
   }
+  if (shapesOverlay.enabled || shapesOverlay.lastDrawn.segments > 0) {
+    shapesOverlay.draw(pendingScene, camera.getViewProjection());
+  }
   if (renderer && pendingScene && (needsRefresh || interactivityDirty)) {
     updateWorldMatrices(pendingScene.nodes, pendingScene.json);
     refreshInstanceMatrices(pendingScene);
@@ -951,7 +988,7 @@ const loadModelFromUrl = async (url: string) => {
     throw new Error(`Failed to fetch model: ${response.status}`);
   }
   if (name.toLowerCase().endsWith(".glb")) {
-    await loadModelFiles([new File([await response.arrayBuffer()], name)]);
+    await loadModelFiles([new File([await response.arrayBuffer()], name)], base);
     return;
   }
   const text = await response.text();
@@ -959,10 +996,11 @@ const loadModelFromUrl = async (url: string) => {
     buffers?: Array<{ uri?: string }>;
     images?: Array<{ uri?: string }>;
     extensions?: { KHR_audio_emitter?: { audio?: Array<{ uri?: string }> } };
+    files?: Array<{ uri?: string }>;
   };
   const uris = new Set<string>();
   const audioItems = json.extensions?.KHR_audio_emitter?.audio ?? [];
-  for (const item of [...(json.buffers ?? []), ...(json.images ?? []), ...audioItems]) {
+  for (const item of [...(json.buffers ?? []), ...(json.images ?? []), ...(json.files ?? []), ...audioItems]) {
     if (item.uri && !item.uri.startsWith("data:")) {
       uris.add(item.uri);
     }
@@ -975,7 +1013,7 @@ const loadModelFromUrl = async (url: string) => {
     }
     files.push(new File([await res.arrayBuffer()], uri));
   }));
-  await loadModelFiles(files);
+  await loadModelFiles(files, base);
 };
 
 type HarnessLoadResult = { status: "ok" | "error"; error: string | null };
@@ -985,6 +1023,7 @@ declare global {
     __loadModel?: (url: string) => Promise<HarnessLoadResult>;
     __lastLoad?: HarnessLoadResult | null;
     __rendererDiagnostics?: () => unknown;
+    __setAnimationTime?: (time: number) => void;
   }
 }
 
@@ -999,6 +1038,36 @@ window.__loadModel = async (url: string) => {
   return window.__lastLoad;
 };
 window.__rendererDiagnostics = () => renderer?.getDiagnostics() ?? null;
+// Debug hook for automated verification of glTF 2.1 state.
+(window as unknown as { __gltf21State?: () => unknown }).__gltf21State = () => {
+  if (!pendingScene) {
+    return null;
+  }
+  return {
+    core21: pendingScene.core21,
+    diagnostics: pendingScene.diagnostics.map((d) => d.code),
+    uniqueIds: pendingScene.uniqueIds.list().map((e) => ({ id: e.id, pointer: e.pointer })),
+    nodes: pendingScene.nodes.map((n, i) => ({ name: pendingScene!.json.nodes?.[i]?.name ?? null, visible: n.visible, worldVisible: n.worldVisible })),
+    drawnInstances: pendingScene.primitives.reduce((t, p) => t + p.instances.length / 16, 0),
+    shapes: pendingScene.shapes.map((sh) => ({ type: sh.type, segments: sh.lines.length / 6 })),
+    boundingVolumes: getWorldBoundingVolumes(pendingScene),
+    overlay: shapesOverlay.lastDrawn,
+    externalAssetInstances: pendingScene.externalAssetInstances
+  };
+};
+(window as unknown as { __setShapesOverlay?: (on: boolean) => void }).__setShapesOverlay = (on: boolean) => {
+  shapesOverlay.setEnabled(on);
+  shapesButton.textContent = on ? "Shapes: on" : "Shapes: off";
+};
+window.__setAnimationTime = (time: number) => {
+  if (!pendingScene) {
+    return;
+  }
+  animationPaused = true;
+  animationTime = time;
+  applyAnimationFrame(pendingScene, time, currentAnimationIndex);
+  interactivityDirty = true;
+};
 (window as unknown as { __runtimeDebug?: () => unknown }).__runtimeDebug = () => interactivityRuntime?.getDebugState() ?? null;
 // Debug hook: report what a pick at normalized (x, y) would hit, plus the
 // world-space position of every node that owns a mesh primitive.
@@ -1024,6 +1093,7 @@ window.__rendererDiagnostics = () => renderer?.getDiagnostics() ?? null;
           world,
           screen: project(world[0], world[1], world[2]),
           visible: node.visible,
+          worldVisible: node.worldVisible,
           selectable: node.selectable,
           bounds: primitive.bounds
         };

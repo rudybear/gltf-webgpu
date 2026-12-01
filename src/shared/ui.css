@@ -150,3 +150,15 @@ button.primary {
     min-height: 60vh;
   }
 }
+
+.canvas-wrap {
+  position: relative;
+}
+
+.canvas-wrap .overlay-canvas {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: transparent;
+  border: 0;
+}
